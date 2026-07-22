@@ -1,0 +1,353 @@
+"""
+SISTEMA DE ANÁLISIS DE VENTAS - FALDAS
+Archivo único para subir a GitHub
+Ejecutar con: streamlit run app.py
+"""
+
+import os
+import pandas as pd
+import streamlit as st
+from datetime import datetime
+from collections import Counter
+from dotenv import load_dotenv
+from belvo.client import Client
+from belvo.exceptions import RequestError
+
+# ==================================================
+# 1. CONFIGURACIÓN INICIAL
+# ==================================================
+
+# Cargar variables de entorno desde .env
+load_dotenv()
+
+# Configurar la página de Streamlit
+st.set_page_config(
+    page_title="📊 Panel de Ventas - Faldas",
+    page_icon="👗",
+    layout="wide"
+)
+
+# ==================================================
+# 2. CONEXIÓN CON EL BANCO (BELVO)
+# ==================================================
+
+def conectar_belvo():
+    """
+    Inicializa y autentica el cliente de Belvo.
+    """
+    try:
+        client = Client(
+            os.getenv("BELVO_SECRET_ID"),
+            os.getenv("BELVO_SECRET_PASSWORD"),
+            environment="sandbox"  # Cambiar a "production" cuando esté listo
+        )
+        return client
+    except Exception as e:
+        st.error(f"❌ Error al conectar con Belvo: {e}")
+        return None
+
+def obtener_transacciones_mes(client, link_id):
+    """
+    Obtiene las transacciones del mes actual.
+    """
+    if not client:
+        return []
+
+    hoy = datetime.now().date()
+    primer_dia_mes = hoy.replace(day=1)
+
+    try:
+        transacciones = client.Transactions.create(
+            link=link_id,
+            date_from=primer_dia_mes.isoformat(),
+            date_to=hoy.isoformat()
+        )
+        return transacciones
+    except RequestError as e:
+        st.error(f"❌ Error de Belvo: {e}")
+        return []
+    except Exception as e:
+        st.error(f"❌ Error inesperado: {e}")
+        return []
+
+# ==================================================
+# 3. PROCESAMIENTO DE DATOS
+# ==================================================
+
+def procesar_transacciones(transacciones):
+    """
+    Procesa las transacciones y genera estadísticas.
+    """
+    if not transacciones:
+        return {
+            "resumen_ventas": [],
+            "total_ingresos": 0,
+            "total_ventas": 0,
+            "transacciones_procesadas": 0
+        }
+
+    # Filtrar solo ingresos (monto > 0)
+    ingresos = [t for t in transacciones if t.get('amount', 0) > 0]
+    
+    # Extraer descripción y monto
+    ventas = []
+    for ingreso in ingresos:
+        descripcion = ingreso.get('description', 'Sin descripción')
+        monto = abs(ingreso.get('amount', 0))
+        fecha = ingreso.get('created_at', datetime.now())
+        
+        ventas.append({
+            'descripcion': descripcion,
+            'monto': monto,
+            'fecha': fecha
+        })
+    
+    # Contar por descripción
+    contador = Counter([v['descripcion'] for v in ventas])
+    
+    # Preparar resumen de ventas
+    resumen_ventas = [
+        {"producto": desc, "unidades": count, "ingreso_total": sum(v['monto'] for v in ventas if v['descripcion'] == desc)}
+        for desc, count in contador.items()
+    ]
+    resumen_ventas.sort(key=lambda x: x['unidades'], reverse=True)
+    
+    return {
+        "resumen_ventas": resumen_ventas,
+        "total_ingresos": sum(v['monto'] for v in ventas),
+        "total_ventas": sum(contador.values()),
+        "transacciones_procesadas": len(ventas),
+        "ventas_detalle": ventas
+    }
+
+# ==================================================
+# 4. DASHBOARD STREAMLIT
+# ==================================================
+
+@st.cache_data(ttl=3600)  # Cache por 1 hora
+def cargar_datos():
+    """
+    Carga los datos desde el banco.
+    """
+    # Verificar credenciales
+    secret_id = os.getenv("BELVO_SECRET_ID")
+    secret_password = os.getenv("BELVO_SECRET_PASSWORD")
+    link_id = os.getenv("BELVO_LINK_ID")
+    
+    if not all([secret_id, secret_password, link_id]):
+        st.warning("⚠️ Faltan credenciales en el archivo .env")
+        return None
+    
+    client = conectar_belvo()
+    if not client:
+        return None
+    
+    transacciones = obtener_transacciones_mes(client, link_id)
+    if not transacciones:
+        return None
+    
+    return procesar_transacciones(transacciones)
+
+def mostrar_dashboard():
+    """
+    Muestra el panel de control.
+    """
+    st.title("👗 Panel de Ventas - Faldas")
+    st.markdown("---")
+    
+    # Cargar datos
+    with st.spinner("🔄 Cargando datos del banco..."):
+        datos = cargar_datos()
+    
+    # Si no hay datos
+    if not datos:
+        st.error("❌ No se pudieron cargar los datos. Verifica:")
+        st.markdown("""
+        1. Que el archivo `.env` existe y tiene las credenciales correctas
+        2. Que tu cuenta de Belvo está activa
+        3. Que el link_id es correcto
+        """)
+        
+        # Mostrar ejemplo en modo demo si no hay credenciales
+        if not os.getenv("BELVO_SECRET_ID"):
+            st.info("💡 **Modo Demo**: Usando datos de ejemplo")
+            mostrar_demo()
+        return
+    
+    # ======== MÉTRICAS PRINCIPALES ========
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        st.metric(
+            "💰 Ingresos Totales",
+            f"${datos['total_ingresos']:,.2f}",
+            delta=None
+        )
+    
+    with col2:
+        st.metric(
+            "📦 Unidades Vendidas",
+            datos['total_ventas'],
+            delta=None
+        )
+    
+    with col3:
+        st.metric(
+            "🏷️ Productos Distintos",
+            len(datos['resumen_ventas']),
+            delta=None
+        )
+    
+    with col4:
+        st.metric(
+            "📄 Transacciones Procesadas",
+            datos['transacciones_procesadas'],
+            delta=None
+        )
+    
+    st.markdown("---")
+    
+    # ======== GRÁFICOS Y TABLAS ========
+    col_izq, col_der = st.columns([2, 1])
+    
+    with col_izq:
+        st.subheader("🏆 Top 10 Productos Más Vendidos")
+        
+        if datos['resumen_ventas']:
+            # Crear DataFrame
+            df_top = pd.DataFrame(datos['resumen_ventas'][:10])
+            
+            # Mostrar tabla
+            st.dataframe(
+                df_top,
+                column_config={
+                    "producto": "Producto",
+                    "unidades": st.column_config.NumberColumn("Unidades", format="%d"),
+                    "ingreso_total": st.column_config.NumberColumn("Ingreso Total", format="$%.2f")
+                },
+                use_container_width=True,
+                hide_index=True
+            )
+            
+            # Gráfico de barras
+            st.subheader("📊 Ventas por Producto")
+            st.bar_chart(
+                df_top.set_index('producto')['unidades'],
+                use_container_width=True
+            )
+    
+    with col_der:
+        st.subheader("📈 Resumen del Mes")
+        
+        # Estadísticas rápidas
+        if datos['resumen_ventas']:
+            producto_top = datos['resumen_ventas'][0]
+            
+            st.info(f"""
+            **Producto estrella** ⭐
+            {producto_top['producto']}
+            - {producto_top['unidades']} unidades
+            - ${producto_top['ingreso_total']:,.2f} ingresos
+            """)
+            
+            # Producto menos vendido
+            if len(datos['resumen_ventas']) > 1:
+                producto_bottom = datos['resumen_ventas'][-1]
+                st.warning(f"""
+                **Producto con menos ventas** 📉
+                {producto_bottom['producto']}
+                - {producto_bottom['unidades']} unidad(es)
+                """)
+    
+    # ======== DETALLE DE TODAS LAS VENTAS ========
+    with st.expander("📋 Ver todas las transacciones", expanded=False):
+        if datos.get('ventas_detalle'):
+            df_detalle = pd.DataFrame(datos['ventas_detalle'])
+            df_detalle['fecha'] = pd.to_datetime(df_detalle['fecha']).dt.strftime('%d/%m/%Y')
+            st.dataframe(
+                df_detalle,
+                column_config={
+                    "fecha": "Fecha",
+                    "descripcion": "Descripción",
+                    "monto": st.column_config.NumberColumn("Monto", format="$%.2f")
+                },
+                use_container_width=True,
+                hide_index=True
+            )
+    
+    # ======== ÚLTIMA ACTUALIZACIÓN ========
+    st.caption(f"🔄 Última actualización: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
+
+def mostrar_demo():
+    """
+    Muestra datos de ejemplo para demostración.
+    """
+    st.success("🎯 **Modo Demo activado** - Mostrando datos de ejemplo")
+    
+    # Datos de ejemplo
+    productos_ejemplo = [
+        "Falda larga floral", "Falda corta lisa", "Falda midi estampada",
+        "Falda larga de cuero", "Falda short plisada", "Falda larga de denim"
+    ]
+    
+    import random
+    ventas_demo = []
+    for producto in productos_ejemplo:
+        unidades = random.randint(5, 30)
+        precio = round(random.uniform(15.99, 45.99), 2)
+        ventas_demo.append({
+            "producto": producto,
+            "unidades": unidades,
+            "ingreso_total": round(unidades * precio, 2)
+        })
+    ventas_demo.sort(key=lambda x: x['unidades'], reverse=True)
+    
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("💰 Ingresos Totales", f"${sum(v['ingreso_total'] for v in ventas_demo):,.2f}")
+    with col2:
+        st.metric("📦 Unidades Vendidas", sum(v['unidades'] for v in ventas_demo))
+    with col3:
+        st.metric("🏷️ Productos Distintos", len(ventas_demo))
+    
+    st.subheader("🏆 Top Productos (Demo)")
+    df_demo = pd.DataFrame(ventas_demo)
+    st.dataframe(df_demo, use_container_width=True, hide_index=True)
+    st.bar_chart(df_demo.set_index('producto')['unidades'])
+    
+    st.info("💡 Para usar datos reales, configura tu archivo .env con las credenciales de Belvo")
+
+# ==================================================
+# 5. MENÚ PRINCIPAL Y EJECUCIÓN
+# ==================================================
+
+def main():
+    """
+    Función principal de la aplicación.
+    """
+    # Menú de navegación en la barra lateral
+    with st.sidebar:
+        st.image("https://cdn-icons-png.flaticon.com/512/3180/3180289.png", width=100)
+        st.title("👗 Menú")
+        
+        opcion = st.radio(
+            "Navegación",
+            ["📊 Dashboard", "⚙️ Configuración"],
+            index=0
+        )
+        
+        st.markdown("---")
+        st.caption("Versión 1.0")
+        st.caption(f"Fecha: {datetime.now().strftime('%d/%m/%Y')}")
+    
+    if opcion == "📊 Dashboard":
+        mostrar_dashboard()
+    
+    elif opcion == "⚙️ Configuración":
+        st.title("⚙️ Configuración")
+        st.markdown("---")
+        
+        st.info("📝 **Instrucciones:**")
+        st.markdown("""
+        1. Crea un archivo `.env` en la raíz del proyecto
+        2. Añade las siguientes variables:
